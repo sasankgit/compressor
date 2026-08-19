@@ -31,7 +31,9 @@ keep the original format instead.
 """
 
 import argparse
+import functools
 import json
+import shutil
 import statistics
 import subprocess
 import sys
@@ -50,6 +52,12 @@ LEVELS = {
     "heavy":  {"jpg_quality": 55, "webp_quality": 58, "crf": 30, "preset": "medium", "scale": 0.75},
 }
 
+AMF_QP_BY_LEVEL = {
+    "low": 20,
+    "medium": 27,
+    "heavy": 33,
+}
+
 
 def human_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
@@ -57,6 +65,41 @@ def human_size(n: float) -> str:
             return f"{n:.1f}{unit}"
         n /= 1024
     return f"{n:.1f}TB"
+
+
+@functools.lru_cache(maxsize=None)
+def _ffmpeg_listing(flag: str) -> str:
+    if not shutil.which("ffmpeg"):
+        return ""
+    try:
+        result = subprocess.run(
+            ["ffmpeg", "-hide_banner", flag],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    return f"{result.stdout}\n{result.stderr}"
+
+
+def ffmpeg_has_encoder(name: str) -> bool:
+    return name in _ffmpeg_listing("-encoders")
+
+
+def ffmpeg_has_filter(name: str) -> bool:
+    return name in _ffmpeg_listing("-filters")
+
+
+def describe_gpu_support() -> str:
+    parts = []
+    if ffmpeg_has_filter("scale_opencl"):
+        parts.append("OpenCL scale filters")
+    if ffmpeg_has_encoder("hevc_amf"):
+        parts.append("AMD HEVC encoder")
+    if ffmpeg_has_encoder("h264_amf"):
+        parts.append("AMD H.264 encoder")
+    return ", ".join(parts) if parts else "not detected by this FFmpeg build"
 
 
 # ---------------------------------------------------------------- images ---
@@ -98,26 +141,75 @@ def probe_duration(path: Path) -> float:
     return float(json.loads(out.stdout)["format"]["duration"])
 
 
-def compress_video(src: Path, dst_dir: Path, level: str, allow_convert: bool) -> Path:
+def _video_command(src: Path, dst_path: Path, level: str, allow_convert: bool,
+                   use_gpu: bool, force_cpu: bool = False):
     settings = LEVELS[level]
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_path = dst_dir / src.name
 
-    codec = "libx265" if allow_convert else "libx264"
-    cmd = ["ffmpeg", "-y", "-i", str(src), "-c:v", codec, "-crf", str(settings["crf"]),
-           "-preset", settings["preset"]]
+    wants_hevc = allow_convert
+    cpu_codec = "libx265" if wants_hevc else "libx264"
+    gpu_codec = "hevc_amf" if wants_hevc else "h264_amf"
+    use_amf = use_gpu and not force_cpu and ffmpeg_has_encoder(gpu_codec)
+    use_opencl_scale = (
+        use_gpu
+        and not force_cpu
+        and settings["scale"] < 1.0
+        and ffmpeg_has_filter("scale_opencl")
+    )
+
+    cmd = ["ffmpeg", "-y"]
+    accel_notes = []
+
+    if use_opencl_scale:
+        cmd += ["-init_hw_device", "opencl=ocl", "-filter_hw_device", "ocl"]
+        accel_notes.append("OpenCL scale")
+
+    cmd += ["-i", str(src)]
+
+    scale_w = f"trunc(iw*{settings['scale']}/2)*2"
+    scale_h = f"trunc(ih*{settings['scale']}/2)*2"
+    if use_opencl_scale:
+        cmd += [
+            "-vf",
+            f"format=nv12,hwupload,scale_opencl=w={scale_w}:h={scale_h}:format=nv12,hwdownload,format=nv12",
+        ]
+    elif settings["scale"] < 1.0:
+        cmd += ["-vf", f"scale={scale_w}:{scale_h}"]
+
+    if use_amf:
+        qp = AMF_QP_BY_LEVEL[level]
+        cmd += ["-c:v", gpu_codec, "-quality", "quality", "-rc", "cqp",
+                "-qp_i", str(qp), "-qp_p", str(qp), "-qp_b", str(qp)]
+        accel_notes.append("AMD AMF encode")
+    else:
+        cmd += ["-c:v", cpu_codec, "-crf", str(settings["crf"]), "-preset", settings["preset"]]
+
+    codec = gpu_codec if use_amf else cpu_codec
 
     if codec == "libx265":
         cmd += ["-tag:v", "hvc1"]  # keeps HEVC mp4s playable on Apple devices/QuickTime
-
-    if settings["scale"] < 1.0:
-        cmd += ["-vf", f"scale=trunc(iw*{settings['scale']}/2)*2:trunc(ih*{settings['scale']}/2)*2"]
+    elif codec == "hevc_amf":
+        cmd += ["-tag:v", "hvc1"]
 
     cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst_path)]
+    return cmd, ", ".join(accel_notes) if accel_notes else "CPU"
+
+
+def compress_video(src: Path, dst_dir: Path, level: str, allow_convert: bool, use_gpu: bool = True) -> Path:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_path = dst_dir / src.name
+
+    cmd, accel = _video_command(src, dst_path, level, allow_convert, use_gpu)
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr[-800:])
+        if use_gpu and accel != "CPU":
+            if dst_path.exists():
+                dst_path.unlink()
+            print(f"  GPU acceleration failed for {src.name}; falling back to CPU.")
+            cmd, _accel = _video_command(src, dst_path, level, allow_convert, use_gpu, force_cpu=True)
+            result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr[-800:])
 
     return dst_path
 
@@ -180,7 +272,7 @@ def pick_sample(files, n):
     return [files[int(i * step)] for i in range(n)]
 
 
-def estimate_ratio(files, level, allow_convert, is_video):
+def estimate_ratio(files, level, allow_convert, is_video, use_gpu=True):
     """Actually compresses each sample file into a throwaway temp dir,
     measures the real compression ratio, then deletes it."""
     ratios = []
@@ -189,7 +281,7 @@ def estimate_ratio(files, level, allow_convert, is_video):
         for f in files:
             try:
                 orig = f.stat().st_size
-                out = compress_video(f, tmp_p, level, allow_convert) if is_video \
+                out = compress_video(f, tmp_p, level, allow_convert, use_gpu) if is_video \
                     else compress_image(f, tmp_p, level, allow_convert)
                 if orig:
                     ratios.append(out.stat().st_size / orig)
@@ -199,7 +291,7 @@ def estimate_ratio(files, level, allow_convert, is_video):
     return statistics.mean(ratios) if ratios else None
 
 
-def estimate_run(input_dir: str, levels, allow_convert: bool, sample_size: int) -> None:
+def estimate_run(input_dir: str, levels, allow_convert: bool, sample_size: int, use_gpu: bool = True) -> None:
     input_p = Path(input_dir)
     images, videos = collect_files(input_p)
 
@@ -215,6 +307,8 @@ def estimate_run(input_dir: str, levels, allow_convert: bool, sample_size: int) 
     print(f"  {len(images)} image(s)  ({human_size(img_total)})")
     print(f"  {len(videos)} video(s)  ({human_size(vid_total)})")
     print(f"  Total: {human_size(grand_total)}\n")
+    if videos:
+        print(f"Video acceleration: {'enabled' if use_gpu else 'disabled'} ({describe_gpu_support()})\n")
 
     img_sample = pick_sample(images, sample_size) if images else []
     vid_sample = pick_sample(videos, sample_size) if videos else []
@@ -223,8 +317,8 @@ def estimate_run(input_dir: str, levels, allow_convert: bool, sample_size: int) 
 
     rows = []
     for level in levels:
-        img_ratio = estimate_ratio(img_sample, level, allow_convert, is_video=False) if img_sample else None
-        vid_ratio = estimate_ratio(vid_sample, level, allow_convert, is_video=True) if vid_sample else None
+        img_ratio = estimate_ratio(img_sample, level, allow_convert, is_video=False, use_gpu=use_gpu) if img_sample else None
+        vid_ratio = estimate_ratio(vid_sample, level, allow_convert, is_video=True, use_gpu=use_gpu) if vid_sample else None
 
         img_est = img_total * img_ratio if img_ratio is not None else img_total
         vid_est = vid_total * vid_ratio if vid_ratio is not None else vid_total
@@ -245,7 +339,7 @@ def estimate_run(input_dir: str, levels, allow_convert: bool, sample_size: int) 
 
 # ---------------------------------------------------------------- modes ----
 
-def preview_one(file_path: str, level: str, allow_convert: bool, out_dir: str) -> None:
+def preview_one(file_path: str, level: str, allow_convert: bool, out_dir: str, use_gpu: bool = True) -> None:
     src = Path(file_path)
     out_dir_p = Path(out_dir)
     out_dir_p.mkdir(parents=True, exist_ok=True)
@@ -253,6 +347,8 @@ def preview_one(file_path: str, level: str, allow_convert: bool, out_dir: str) -
     orig_size = src.stat().st_size
 
     print(f"\nPreviewing: {src.name}  ({human_size(orig_size)})  level={level}  convert={allow_convert}")
+    if ext in VIDEO_EXTS:
+        print(f"  Video acceleration: {'enabled' if use_gpu else 'disabled'} ({describe_gpu_support()})")
 
     if ext in IMAGE_EXTS:
         t0 = time.time()
@@ -267,7 +363,7 @@ def preview_one(file_path: str, level: str, allow_convert: bool, out_dir: str) -
 
     elif ext in VIDEO_EXTS:
         t0 = time.time()
-        new_path = compress_video(src, out_dir_p, level, allow_convert)
+        new_path = compress_video(src, out_dir_p, level, allow_convert, use_gpu)
         elapsed = time.time() - t0
         print_stats(orig_size, new_path.stat().st_size, elapsed)
 
@@ -286,7 +382,7 @@ def preview_one(file_path: str, level: str, allow_convert: bool, out_dir: str) -
         print(f"  Unsupported file type: {ext} (only .jpg/.jpeg/.mp4 are handled)")
 
 
-def batch_run(input_dir: str, output_dir: str, level: str, allow_convert: bool) -> None:
+def batch_run(input_dir: str, output_dir: str, level: str, allow_convert: bool, use_gpu: bool = True) -> None:
     input_p = Path(input_dir)
     output_p = Path(output_dir)
     files = [p for p in input_p.rglob("*") if p.suffix.lower() in IMAGE_EXTS | VIDEO_EXTS]
@@ -299,6 +395,7 @@ def batch_run(input_dir: str, output_dir: str, level: str, allow_convert: bool) 
     failed = []
 
     print(f"Found {len(files)} files. level={level}, convert={allow_convert}")
+    print(f"Video acceleration: {'enabled' if use_gpu else 'disabled'} ({describe_gpu_support()})")
     print(f"Originals stay untouched in {input_dir}; output goes to {output_dir}\n")
 
     for i, f in enumerate(files, 1):
@@ -309,7 +406,7 @@ def batch_run(input_dir: str, output_dir: str, level: str, allow_convert: bool) 
             if f.suffix.lower() in IMAGE_EXTS:
                 out = compress_image(f, dst_dir, level, allow_convert)
             else:
-                out = compress_video(f, dst_dir, level, allow_convert)
+                out = compress_video(f, dst_dir, level, allow_convert, use_gpu)
             new_size = out.stat().st_size
             total_orig += orig_size
             total_new += new_size
