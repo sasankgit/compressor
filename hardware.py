@@ -24,11 +24,11 @@ from typing import List, Optional
 LEVELS = {
     "low":    {"jpg_quality": 90, "webp_quality": 90, "crf": 18, "preset": "slow",   "scale": 1.0},
     "medium": {"jpg_quality": 78, "webp_quality": 80, "crf": 24, "preset": "medium", "scale": 1.0},
-    "heavy":  {"jpg_quality": 55, "webp_quality": 58, "crf": 30, "preset": "medium", "scale": 0.75},
+    "heavy":  {"jpg_quality": 50, "webp_quality": 52, "crf": 32, "preset": "medium", "scale": 0.70},
 }
 
-AMF_QP = {"low": 20, "medium": 27, "heavy": 33}
-VAAPI_QP = {"low": 24, "medium": 30, "heavy": 38}
+AMF_QP = {"low": 20, "medium": 27, "heavy": 35}
+VAAPI_QP = {"low": 24, "medium": 30, "heavy": 41}
 
 # Minimum-safe probe size. AMD AMF and some NVENC/QSV drivers reject or
 # silently fail on very small frames (e.g. 64x64), which was causing
@@ -382,10 +382,10 @@ class HardwareManager:
             qp = VAAPI_QP[level]
             cmd += ["-qp", str(qp), "-quality", "quality"]
         elif encoder.ffmpeg_codec.endswith("_qsv"):
-            q = {"low": 23, "medium": 28, "heavy": 35}[level]
+            q = {"low": 23, "medium": 28, "heavy": 38}[level]
             cmd += ["-global_quality", str(q), "-look_ahead", "0"]
         elif encoder.ffmpeg_codec.endswith("_nvenc"):
-            cq = {"low": 20, "medium": 26, "heavy": 32}[level]
+            cq = {"low": 20, "medium": 26, "heavy": 35}[level]
             cmd += ["-rc", "constqp", "-cq", str(cq)]
         else:
             cmd += ["-crf", str(settings["crf"]), "-preset", settings["preset"]]

@@ -46,23 +46,23 @@ def compress_image(src: Path, dst_dir: Path, level: str, allow_convert: bool) ->
     orig_size = src.stat().st_size
 
     img = Image.open(src)
-    exif = img.info.get("exif")
+    metadata = {
+        key: img.info[key]
+        for key in ("exif", "icc_profile", "xmp", "comment", "dpi")
+        if key in img.info
+    }
     if img.mode != "RGB":
         img = img.convert("RGB")
 
     candidates = []
     jpg_path = dst_dir / (src.stem + ".jpg")
-    jpg_kwargs = {"quality": settings["jpg_quality"], "optimize": True}
-    if exif:
-        jpg_kwargs["exif"] = exif
+    jpg_kwargs = {"quality": settings["jpg_quality"], "optimize": True, **metadata}
     img.save(jpg_path, "JPEG", **jpg_kwargs)
     candidates.append(jpg_path)
 
     if allow_convert:
         webp_path = dst_dir / (src.stem + ".webp")
-        webp_kwargs = {"quality": settings["webp_quality"], "method": 6}
-        if exif:
-            webp_kwargs["exif"] = exif
+        webp_kwargs = {"quality": settings["webp_quality"], "method": 6, **metadata}
         img.save(webp_path, "WEBP", **webp_kwargs)
         candidates.append(webp_path)
 
@@ -178,9 +178,6 @@ class ParallelBatchCompressor:
         encoders = self.hw.get_encoders(want_hevc)
         if not encoders:
             raise RuntimeError("No video encoders available")
-        hardware_encoders = [enc for enc in encoders if enc.hw_type != "cpu"]
-        if hardware_encoders:
-            encoders = hardware_encoders
         with self._lock:
             enc = encoders[self._encoder_index % len(encoders)]
             self._encoder_index += 1
