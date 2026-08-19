@@ -35,8 +35,9 @@ def install_sigint_handler():
 
 def compress_image(src: Path, dst_dir: Path, level: str, allow_convert: bool) -> Path:
     """Compress one image. Always writes a freshly re-encoded JPEG (and WebP,
-    if allow_convert), keeping whichever candidate is smaller. The original
-    file is never copied through as a substitute for compression."""
+    if allow_convert), keeping whichever candidate is smaller while retaining
+    the source EXIF metadata. The original file is never copied through as a
+    substitute for compression."""
     if _shutdown_requested.is_set():
         raise InterruptedError("Shutdown requested")
 
@@ -45,17 +46,24 @@ def compress_image(src: Path, dst_dir: Path, level: str, allow_convert: bool) ->
     orig_size = src.stat().st_size
 
     img = Image.open(src)
+    exif = img.info.get("exif")
     if img.mode != "RGB":
         img = img.convert("RGB")
 
     candidates = []
     jpg_path = dst_dir / (src.stem + ".jpg")
-    img.save(jpg_path, "JPEG", quality=settings["jpg_quality"], optimize=True)
+    jpg_kwargs = {"quality": settings["jpg_quality"], "optimize": True}
+    if exif:
+        jpg_kwargs["exif"] = exif
+    img.save(jpg_path, "JPEG", **jpg_kwargs)
     candidates.append(jpg_path)
 
     if allow_convert:
         webp_path = dst_dir / (src.stem + ".webp")
-        img.save(webp_path, "WEBP", quality=settings["webp_quality"], method=6)
+        webp_kwargs = {"quality": settings["webp_quality"], "method": 6}
+        if exif:
+            webp_kwargs["exif"] = exif
+        img.save(webp_path, "WEBP", **webp_kwargs)
         candidates.append(webp_path)
 
     candidates.sort(key=lambda p: p.stat().st_size)
@@ -170,6 +178,9 @@ class ParallelBatchCompressor:
         encoders = self.hw.get_encoders(want_hevc)
         if not encoders:
             raise RuntimeError("No video encoders available")
+        hardware_encoders = [enc for enc in encoders if enc.hw_type != "cpu"]
+        if hardware_encoders:
+            encoders = hardware_encoders
         with self._lock:
             enc = encoders[self._encoder_index % len(encoders)]
             self._encoder_index += 1
