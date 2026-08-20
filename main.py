@@ -100,9 +100,9 @@ def batch_run(input_dir: str, output_dir: str, level: str, allow_convert: bool, 
 
     def progress_cb(idx, total, rel, orig, new, pct, err):
         if err:
-            print(f"[{idx}/{total}] {rel}  FAILED: {err}")
+            print(f"[{idx}/{total}] {rel}  FAILED: {err}", flush=True)
         else:
-            print(f"[{idx}/{total}] {rel}  {human_size(orig)} -> {human_size(new)}  ({pct:.0f}% saved)")
+            print(f"[{idx}/{total}] {rel}  {human_size(orig)} -> {human_size(new)}  ({pct:.0f}% saved)", flush=True)
 
     t0 = time.time()
     processed, failed, total_orig, total_new = compressor.run_batch(

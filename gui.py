@@ -235,10 +235,13 @@ class CompressGUI:
         def cb(idx, tot, rel, orig, new, pct, err):
             self.msg_queue.put(("batch_row", (idx, tot, rel, orig, new, pct, err)))
 
-        processed, failed, total_orig, total_new = compressor.run_batch(
-            files, input_p, output_p, level, allow_convert, progress_callback=cb
-        )
-        self.msg_queue.put(("batch_done", (total, failed, total_orig, total_new)))
+        try:
+            processed, failed, total_orig, total_new = compressor.run_batch(
+                files, input_p, output_p, level, allow_convert, progress_callback=cb
+            )
+            self.msg_queue.put(("batch_done", (total, failed, total_orig, total_new)))
+        except Exception as exc:
+            self.msg_queue.put(("batch_error", str(exc)))
 
     def _poll_queue(self):
         try:
@@ -272,6 +275,9 @@ class CompressGUI:
                         self._log(f"[{i}/{total}] {rel}: FAILED ({err})")
                     else:
                         self._log(f"[{i}/{total}] {rel}: {human_size(orig_size)} -> {human_size(new_size)} ({pct:.0f}% saved)")
+                elif kind == "batch_error":
+                    self.batch_btn.config(state="normal")
+                    self._log(f"=== Batch failed: {data} ===")
                 elif kind == "batch_done":
                     total, failed, total_orig, total_new = data
                     self.batch_btn.config(state="normal")

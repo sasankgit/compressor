@@ -393,7 +393,9 @@ class HardwareManager:
         if "hevc" in encoder.ffmpeg_codec:
             cmd += ["-tag:v", "hvc1"]
 
-        cmd += ["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst)]
+        cmd += ["-map_metadata", "0", "-map_chapters", "0",
+            "-map_metadata:s:v:0", "0:s:v:0",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(dst)]
         return cmd
 
 
