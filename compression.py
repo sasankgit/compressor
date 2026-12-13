@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -20,6 +20,8 @@ from hardware import HardwareManager, Encoder, human_size, LEVELS
 
 IMAGE_EXTS = {".jpg", ".jpeg"}
 VIDEO_EXTS = {".mp4"}
+GPU_VRAM_BYTES = 4 * 1024 * 1024 * 1024
+GPU_VRAM_BUDGET = int(GPU_VRAM_BYTES * 0.70)
 
 # Global shutdown flag for Ctrl+C
 _shutdown_requested = threading.Event()
@@ -54,6 +56,12 @@ def compress_image(src: Path, dst_dir: Path, level: str, allow_convert: bool) ->
     if img.mode != "RGB":
         img = img.convert("RGB")
 
+    return _encode_image(img, src, dst_dir, level, allow_convert, metadata)
+
+
+def _encode_image(img: Image.Image, src: Path, dst_dir: Path, level: str,
+                  allow_convert: bool, metadata: dict) -> Path:
+    settings = LEVELS[level]
     candidates = []
     jpg_path = dst_dir / (src.stem + ".jpg")
     jpg_kwargs = {"quality": settings["jpg_quality"], "optimize": True, **metadata}
@@ -75,6 +83,125 @@ def compress_image(src: Path, dst_dir: Path, level: str, allow_convert: bool) ->
     for extra in candidates[1:]:
         extra.unlink()
     return best
+
+
+class OpenCLImageBatchProcessor:
+    """GPU color/resize stage for decoded RGB image batches.
+
+    JPEG and WebP entropy encoding stay on the CPU because the RX 5500M has
+    no Pillow-compatible GPU JPEG encoder. GPU buffers are capped below 4 GB.
+    """
+
+    def __init__(self, scale: float, device=None):
+        self.scale = scale
+        self.context = self.queue = self.program = None
+        self.max_bytes = GPU_VRAM_BUDGET
+        self.error = None
+        try:
+            import numpy as np
+            import pyopencl as cl  # type: ignore[reportMissingImports]
+
+            if device is None:
+                devices = [candidate for platform in cl.get_platforms()
+                           for candidate in platform.get_devices(device_type=cl.device_type.GPU)]
+                if not devices:
+                    raise RuntimeError("No OpenCL GPU device found")
+                devices.sort(key=lambda candidate: int(candidate.global_mem_size), reverse=True)
+                device = devices[0]
+            self.np, self.cl = np, cl
+            self.context = cl.Context([device])
+            self.queue = cl.CommandQueue(self.context)
+            self.max_bytes = min(GPU_VRAM_BUDGET, int(device.global_mem_size * 0.70))
+            self.program = cl.Program(self.context, """
+                __kernel void resize_rgb(
+                    __global const uchar *src, __global uchar *dst,
+                    __global const uint *src_offsets, __global const uint *dst_offsets,
+                    __global const uint *widths, __global const uint *heights,
+                    __global const uint *out_widths, __global const uint *out_heights,
+                    const uint count) {
+                    uint image = get_global_id(0);
+                    uint pixel = get_global_id(1);
+                    if (image >= count) return;
+                    uint out_w = out_widths[image], out_h = out_heights[image];
+                    if (pixel >= out_w * out_h) return;
+                    uint x = pixel % out_w, y = pixel / out_w;
+                    float sx = (((float)x + 0.5f) * widths[image] / out_w) - 0.5f;
+                    float sy = (((float)y + 0.5f) * heights[image] / out_h) - 0.5f;
+                    uint x0 = (uint)max(0.0f, floor(sx));
+                    uint y0 = (uint)max(0.0f, floor(sy));
+                    uint x1 = min(x0 + 1, widths[image] - 1);
+                    uint y1 = min(y0 + 1, heights[image] - 1);
+                    float fx = clamp(sx - x0, 0.0f, 1.0f);
+                    float fy = clamp(sy - y0, 0.0f, 1.0f);
+                    uint base = src_offsets[image], out = dst_offsets[image] + pixel * 3;
+                    for (uint channel = 0; channel < 3; channel++) {
+                        float a = src[base + (y0 * widths[image] + x0) * 3 + channel];
+                        float b = src[base + (y0 * widths[image] + x1) * 3 + channel];
+                        float c = src[base + (y1 * widths[image] + x0) * 3 + channel];
+                        float d = src[base + (y1 * widths[image] + x1) * 3 + channel];
+                        dst[out + channel] = (uchar)(a * (1.0f - fx) * (1.0f - fy) +
+                            b * fx * (1.0f - fy) + c * (1.0f - fx) * fy + d * fx * fy + 0.5f);
+                    }
+                }
+            """).build()
+        except Exception as exc:
+            self.error = str(exc)
+
+    @classmethod
+    def create_all(cls, scale: float) -> list:
+        try:
+            import pyopencl as cl  # type: ignore[reportMissingImports]
+            devices = [device for platform in cl.get_platforms()
+                       for device in platform.get_devices(device_type=cl.device_type.GPU)]
+            devices.sort(key=lambda device: int(device.global_mem_size), reverse=True)
+            return [cls(scale, device) for device in devices]
+        except Exception:
+            return []
+
+    @property
+    def available(self) -> bool:
+        return self.program is not None
+
+    def process(self, decoded_images: list) -> list:
+        if not self.available:
+            raise RuntimeError(self.error or "OpenCL is unavailable")
+        np, cl = self.np, self.cl
+        source_offsets, output_offsets = [], []
+        widths, heights, out_widths, out_heights = [], [], [], []
+        source_parts = []
+        source_total = output_total = 0
+        for image in decoded_images:
+            rgb = np.ascontiguousarray(image, dtype=np.uint8)
+            height, width = rgb.shape[:2]
+            out_width = max(2, int(width * self.scale) // 2 * 2)
+            out_height = max(2, int(height * self.scale) // 2 * 2)
+            source_offsets.append(source_total)
+            output_offsets.append(output_total)
+            widths.append(width)
+            heights.append(height)
+            out_widths.append(out_width)
+            out_heights.append(out_height)
+            source_parts.append(rgb.reshape(-1))
+            source_total += rgb.size
+            output_total += out_width * out_height * 3
+
+        source_host = np.concatenate(source_parts)
+        output_host = np.empty(output_total, dtype=np.uint8)
+        flags = cl.mem_flags
+        source_buffer = cl.Buffer(self.context, flags.READ_ONLY | flags.COPY_HOST_PTR, hostbuf=source_host)
+        output_buffer = cl.Buffer(self.context, flags.WRITE_ONLY, output_host.nbytes)
+        metadata = [np.asarray(values, dtype=np.uint32) for values in
+                    (source_offsets, output_offsets, widths, heights, out_widths, out_heights)]
+        metadata_buffers = [cl.Buffer(self.context, flags.READ_ONLY | flags.COPY_HOST_PTR, hostbuf=values)
+                            for values in metadata]
+        event = self.program.resize_rgb(
+            self.queue, (len(decoded_images), max(out_widths) * max(out_heights)), None,
+            source_buffer, output_buffer, *metadata_buffers, np.uint32(len(decoded_images)))
+        event.wait()
+        cl.enqueue_copy(self.queue, output_host, output_buffer).wait()
+        return [Image.fromarray(output_host[offset:offset + width * height * 3]
+                                .reshape((height, width, 3)), "RGB")
+                for offset, width, height in zip(output_offsets, out_widths, out_heights)]
 
 
 def compress_video(src: Path, dst_dir: Path, level: str, allow_convert: bool,
@@ -217,24 +344,12 @@ class ParallelBatchCompressor:
 
         with ThreadPoolExecutor(max_workers=self.image_workers) as image_ex, \
                 ThreadPoolExecutor(max_workers=self.video_workers) as video_ex:
-            futures = {
-                image_ex.submit(task, f): i for i, f in image_files
-            }
-            futures.update({
-                video_ex.submit(task, f): i for i, f in video_files
-            })
-            for future in as_completed(futures):
-                if _shutdown_requested.is_set():
-                    # Cancel remaining futures
-                    for fut in futures:
-                        fut.cancel()
-                    break
-                idx = futures[future]
+            def report_future(future, idx):
+                nonlocal processed, failed, total_orig, total_new
                 try:
                     rel, orig_size, new_size, err = future.result()
-                except Exception as e:
-                    rel, orig_size, new_size, err = "?", 0, 0, str(e)
-
+                except Exception as exc:
+                    rel, orig_size, new_size, err = "?", 0, 0, str(exc)
                 with results_lock:
                     if err:
                         failed += 1
@@ -247,6 +362,112 @@ class ParallelBatchCompressor:
                         pct = (orig_size - new_size) / orig_size * 100 if orig_size else 0
                         if progress_callback:
                             progress_callback(idx, total, rel, orig_size, new_size, pct, None)
+
+            def encode_gpu_result(index, f, image, metadata):
+                rel = str(f.relative_to(input_dir))
+                try:
+                    if _shutdown_requested.is_set():
+                        return rel, f.stat().st_size, 0, "Shutdown requested"
+                    dst_dir = (output_dir / f.relative_to(input_dir)).parent
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    out = _encode_image(image, f, dst_dir, level, allow_convert, metadata)
+                    return rel, f.stat().st_size, out.stat().st_size, None
+                except Exception as exc:
+                    return rel, f.stat().st_size, 0, str(exc)
+
+            image_futures = {}
+            gpu_processors = [processor for processor in
+                              OpenCLImageBatchProcessor.create_all(LEVELS[level]["scale"])
+                              if processor.available]
+            gpu_pending = {}
+
+            def flush_completed_images():
+                if not image_futures:
+                    return
+                done, _ = wait(list(image_futures), timeout=0)
+                for future in done:
+                    report_future(future, image_futures.pop(future))
+
+            def drain_gpu_once():
+                if not gpu_pending:
+                    return
+                done, _ = wait(list(gpu_pending), return_when=FIRST_COMPLETED)
+                for gpu_future in done:
+                    batch = gpu_pending.pop(gpu_future)
+                    try:
+                        gpu_images = gpu_future.result()
+                        for item, gpu_image in zip(batch, gpu_images):
+                            index, f, _decoded, metadata, _estimated = item
+                            image_futures[image_ex.submit(
+                                encode_gpu_result, index, f, gpu_image, metadata
+                            )] = index
+                    except Exception:
+                        for index, f, _decoded, _metadata, _estimated in batch:
+                            image_futures[image_ex.submit(task, f)] = index
+                    finally:
+                        for _index, _f, decoded, _metadata, _estimated in batch:
+                            decoded.close()
+                flush_completed_images()
+
+            with ThreadPoolExecutor(max_workers=max(1, len(gpu_processors))) as gpu_ex:
+                batch = []
+                batch_bytes = 0
+                processor_index = 0
+
+                def submit_gpu_batch():
+                    nonlocal batch, batch_bytes, processor_index
+                    if not batch:
+                        return
+                    processor = gpu_processors[processor_index % len(gpu_processors)]
+                    processor_index += 1
+                    gpu_pending[gpu_ex.submit(processor.process, [item[2] for item in batch])] = batch
+                    batch = []
+                    batch_bytes = 0
+
+                if gpu_processors:
+                    for index, f in image_files:
+                        try:
+                            with Image.open(f) as opened:
+                                metadata = {key: opened.info[key]
+                                            for key in ("exif", "icc_profile", "xmp", "comment", "dpi")
+                                            if key in opened.info}
+                                decoded = opened.convert("RGB")
+                            decoded_bytes = decoded.width * decoded.height * 3
+                            output_width = max(2, int(decoded.width * LEVELS[level]["scale"]) // 2 * 2)
+                            output_height = max(2, int(decoded.height * LEVELS[level]["scale"]) // 2 * 2)
+                            estimated = decoded_bytes + output_width * output_height * 3
+                            processor = gpu_processors[processor_index % len(gpu_processors)]
+                            if batch and batch_bytes + estimated > processor.max_bytes:
+                                submit_gpu_batch()
+                            if estimated > processor.max_bytes:
+                                decoded.close()
+                                image_futures[image_ex.submit(task, f)] = index
+                                continue
+                            batch.append((index, f, decoded, metadata, estimated))
+                            batch_bytes += estimated
+                            if len(gpu_pending) >= len(gpu_processors):
+                                drain_gpu_once()
+                        except Exception:
+                            image_futures[image_ex.submit(task, f)] = index
+                    submit_gpu_batch()
+                    while gpu_pending:
+                        drain_gpu_once()
+                else:
+                    image_futures.update({
+                        image_ex.submit(task, f): i for i, f in image_files
+                    })
+
+                for future in as_completed(image_futures):
+                    report_future(future, image_futures[future])
+
+            if not _shutdown_requested.is_set():
+                video_futures = {video_ex.submit(task, f): i for i, f in video_files}
+                for future in as_completed(video_futures):
+                    if _shutdown_requested.is_set():
+                        for pending in video_futures:
+                            pending.cancel()
+                        break
+                    report_future(future, video_futures[future])
         return processed, failed, total_orig, total_new
 
 
